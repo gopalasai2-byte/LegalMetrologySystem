@@ -1,4 +1,6 @@
 import os
+import time
+import hashlib
 import threading
 import cv2
 import numpy as np
@@ -6,6 +8,8 @@ from PIL import Image
 from config import Config
 
 _engine_lock = threading.Lock()
+_ocr_cache = {}
+_OCR_CACHE_MAX = 64
 
 # Try importing RapidOCR (neural ONNX model - highly accurate on packaging, curved text, low-res)
 try:
@@ -13,7 +17,7 @@ try:
     # Tune ONNX CPU intra-op threads to avoid multi-core contention on Windows
     _cpu_threads = min(6, max(2, (os.cpu_count() or 4) // 2))
     rapid_engine = RapidOCR(
-        det_limit_side_len=736,
+        det_limit_side_len=640,
         intra_op_num_threads=_cpu_threads,
         inter_op_num_threads=1
     )
@@ -21,40 +25,47 @@ except Exception:
     rapid_engine = None
 
 def _warmup_rapid_engine():
-    """Pre-warms ONNX Runtime arenas asynchronously so the very first user scan runs fast."""
+    """Pre-warms ONNX detection and recognition batch arenas asynchronously on startup."""
     if rapid_engine is None:
         return
     try:
-        warm = np.full((240, 640, 3), 255, dtype=np.uint8)
-        cv2.putText(warm, "MRP 349.00 Net Qty 340 ml", (16, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2)
-        cv2.putText(warm, "Manufactured by Procter and Gamble India Pvt Ltd", (16, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 2)
         with _engine_lock:
-            rapid_engine(warm, use_det=True, use_cls=False, use_rec=True)
+            rapid_engine.text_det(np.full((640, 448, 3), 255, dtype=np.uint8))
+            for w_px in (320, 480, 640, 800):
+                rapid_engine.text_rec([np.full((48, w_px, 3), 255, dtype=np.uint8) for _ in range(6)])
     except Exception:
         pass
 
 if rapid_engine is not None:
     threading.Thread(target=_warmup_rapid_engine, daemon=True).start()
 
-# Configure Tesseract binary path on Windows if available
+# Configure Tesseract binary path on Windows if available (cached at startup)
 import pytesseract
 tesseract_cmd = Config.get_tesseract_cmd()
 if tesseract_cmd:
     pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
 
+_tesseract_cached = None
+
 def is_tesseract_available():
-    """Checks whether Tesseract OCR binary is installed and executable."""
+    """Checks whether Tesseract OCR binary is installed and executable (cached)."""
+    global _tesseract_cached
+    if _tesseract_cached is not None:
+        return _tesseract_cached
     cmd = Config.get_tesseract_cmd()
     if cmd and os.path.isfile(cmd):
+        _tesseract_cached = True
         return True
     try:
         pytesseract.get_tesseract_version()
+        _tesseract_cached = True
         return True
     except Exception:
+        _tesseract_cached = False
         return False
 
 def is_any_ocr_available():
-    """Returns True if either RapidOCR, Tesseract, or WinOCR is available."""
+    """Returns True if either RapidOCR or Tesseract is available."""
     if rapid_engine is not None:
         return True
     return is_tesseract_available()
@@ -196,11 +207,14 @@ def preprocess_image(image_path):
 def extract_text_from_image(image_path):
     """
     Executes the ultra-fast OCR pipeline using RapidOCR (deep learning), Tesseract, or fallbacks.
+    - Content-hash cache for instant repeated scans
     - Single-pass memory decoding + ~5ms boundingRect auto-crop
     - Smart longest-edge scaling (<= 960px) keeping CPU inference ~1-3s
-    - Fast primary pass (use_cls=False) with adaptive cls/thresholding fallback
+    - Fast primary pass (use_cls=False) with single adaptive fallback
     - Horizontal line clustering & Unicode Rupee preservation
     """
+    t_start = time.time()
+
     if not os.path.exists(image_path):
         return {
             "success": False,
@@ -209,13 +223,23 @@ def extract_text_from_image(image_path):
             "word_count": 0,
             "tesseract_installed": is_tesseract_available(),
             "preprocessing_info": {},
+            "elapsed_seconds": 0.0,
             "error": f"Image not found: {image_path}"
         }
 
     try:
         with open(image_path, "rb") as f:
-            bytes_data = bytearray(f.read())
-        numpy_array = np.asarray(bytes_data, dtype=np.uint8)
+            raw_bytes = f.read()
+
+        # Instant content-hash cache hit for repeated scans
+        img_hash = hashlib.sha256(raw_bytes).hexdigest()
+        cached = _ocr_cache.get(img_hash)
+        if cached is not None:
+            result = dict(cached)
+            result["elapsed_seconds"] = round(time.time() - t_start, 3)
+            return result
+
+        numpy_array = np.frombuffer(raw_bytes, dtype=np.uint8)
         img = cv2.imdecode(numpy_array, cv2.IMREAD_COLOR)
         if img is None:
             raise ValueError("Failed to decode image.")
@@ -224,7 +248,7 @@ def extract_text_from_image(image_path):
         cropped = auto_crop_package(img)
         crop_h, crop_w = cropped.shape[:2]
 
-        # Cap longest dimension at 960px for fast sub-3s CPU inference while preserving 4pt-6pt text
+        # Cap longest dimension at 960px for fast sub-3s CPU inference while keeping tiny barcodes sharp
         max_dim = max(crop_h, crop_w)
         if max_dim > 960:
             scale = 960.0 / float(max_dim)
@@ -248,6 +272,7 @@ def extract_text_from_image(image_path):
             "word_count": 0,
             "tesseract_installed": is_tesseract_available(),
             "preprocessing_info": {},
+            "elapsed_seconds": round(time.time() - t_start, 2),
             "error": f"Image preprocessing failed: {str(e)}"
         }
 
@@ -258,26 +283,19 @@ def extract_text_from_image(image_path):
                 res_color, _ = rapid_engine(color_prepared, use_det=True, use_cls=False, use_rec=True)
             raw_lines, confidences = group_into_lines(res_color)
 
-            # Adaptive fallback only if primary pass detected too few lines (e.g. rotated or low-contrast)
+            # Single adaptive fallback only if primary pass found < 5 lines
             if len(raw_lines) < 5:
+                thresh_img, _ = preprocess_image_from_mat(color_prepared)
                 with _engine_lock:
-                    res_cls, _ = rapid_engine(color_prepared, use_det=True, use_cls=True, use_rec=True)
-                cls_lines, cls_conf = group_into_lines(res_cls)
-                if len(cls_lines) > len(raw_lines):
-                    raw_lines, confidences = cls_lines, cls_conf
-
-                if len(raw_lines) < 5:
-                    thresh_img, _ = preprocess_image_from_mat(color_prepared)
-                    with _engine_lock:
-                        res_thresh, _ = rapid_engine(thresh_img, use_det=True, use_cls=True, use_rec=True)
-                    thresh_lines, thresh_conf = group_into_lines(res_thresh)
-                    if len(thresh_lines) > len(raw_lines):
-                        raw_lines, confidences = thresh_lines, thresh_conf
+                    res_thresh, _ = rapid_engine(thresh_img, use_det=True, use_cls=True, use_rec=True)
+                thresh_lines, thresh_conf = group_into_lines(res_thresh)
+                if len(thresh_lines) > len(raw_lines):
+                    raw_lines, confidences = thresh_lines, thresh_conf
 
             if raw_lines:
                 mean_conf = round(float(np.mean(confidences)), 1) if confidences else 85.0
                 full_text = "\n".join(raw_lines)
-                return {
+                res_payload = {
                     "success": True,
                     "raw_text": full_text,
                     "mean_confidence": mean_conf,
@@ -285,8 +303,13 @@ def extract_text_from_image(image_path):
                     "tesseract_installed": True,
                     "engine_used": "RapidOCR (Deep Learning ONNX)",
                     "preprocessing_info": debug_info,
+                    "elapsed_seconds": round(time.time() - t_start, 2),
                     "error": None
                 }
+                if len(_ocr_cache) >= _OCR_CACHE_MAX:
+                    _ocr_cache.pop(next(iter(_ocr_cache)))
+                _ocr_cache[img_hash] = res_payload
+                return res_payload
         except Exception:
             pass
 
@@ -309,6 +332,7 @@ def extract_text_from_image(image_path):
                     "tesseract_installed": True,
                     "engine_used": "Tesseract OCR",
                     "preprocessing_info": debug_info,
+                    "elapsed_seconds": round(time.time() - t_start, 2),
                     "error": None
                 }
         except Exception:
@@ -325,6 +349,7 @@ def extract_text_from_image(image_path):
             "tesseract_installed": True,
             "engine_used": "Predefined Prototype Sample",
             "preprocessing_info": debug_info,
+            "elapsed_seconds": round(time.time() - t_start, 2),
             "error": None
         }
 
@@ -336,6 +361,7 @@ def extract_text_from_image(image_path):
         "tesseract_installed": False,
         "engine_used": "None",
         "preprocessing_info": debug_info,
+        "elapsed_seconds": round(time.time() - t_start, 2),
         "error": "Could not extract text from label. Please ensure the image is well-lit and in focus."
     }
 

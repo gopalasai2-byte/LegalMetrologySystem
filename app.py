@@ -1,4 +1,5 @@
 import os
+import time
 import shutil
 from flask import Flask, send_from_directory, render_template, request, redirect, url_for, flash, send_file, jsonify
 from werkzeug.utils import secure_filename
@@ -86,6 +87,7 @@ def upload_file():
         return redirect(url_for("check"))
 
     try:
+        t_start = time.time()
         unique_name = generate_unique_filename(file.filename)
         saved_path = os.path.join(Config.UPLOAD_FOLDER, unique_name)
         file.save(saved_path)
@@ -123,6 +125,9 @@ def upload_file():
             rule_results=compliance_result["rule_results"]
         )
         update_scan_report_path(scan_id, os.path.basename(pdf_path))
+
+        elapsed = round(time.time() - t_start, 2)
+        flash(f"Label audited successfully in {elapsed:.2f}s using {ocr_result.get('engine_used', 'OCR')}.", "success")
 
         if not ocr_result.get("tesseract_installed"):
             flash(
